@@ -284,6 +284,241 @@ function bestMove(board, player, maxDepth = 12, timeLimitMs = 2000) {
   deadline = Infinity;
   return bestCol;
 }
+
+// ---- Exact solver: bitboards + transposition table + pruning of losing moves ----
+// Each column uses 7 bits (6 cells + 1 empty guard bit). Columns 0-3 live in a low 28-bit word and
+// columns 4-6 in a high 28-bit word, so everything stays in fast 32-bit integer arithmetic.
+// Scores: >0 side to move wins, 0 draw, <0 loses; larger magnitude = faster win / slower loss.
+
+const W28 = 0xFFFFFFF;
+const BOT_LO = 0x204081; // bottom cell of columns 0-3
+const BOT_HI = 0x4081; // bottom cell of columns 4-6
+const BRD_LO = 0x3F * BOT_LO; // all 6 cells of columns 0-3
+const BRD_HI = 0x3F * BOT_HI;
+const TT_BITS = 21;
+const ttLo = new Int32Array(1 << TT_BITS);
+const ttHi = new Int32Array(1 << TT_BITS);
+const ttVal = new Int8Array(1 << TT_BITS); // 0 = empty; 1..37 = upper bound; 38.. = lower bound
+
+const sCurLo = new Int32Array(44); // stones of the side to move, per search depth
+const sCurHi = new Int32Array(44);
+const sMaskLo = new Int32Array(44); // all stones
+const sMaskHi = new Int32Array(44);
+const sMoves = new Int32Array(44); // number of stones on the board
+const ordCol = new Int8Array(44 * 7);
+const ordScore = new Int8Array(44 * 7);
+let WL = 0;
+let WH = 0;
+let solveDeadline = Infinity;
+let solveNodes = 0;
+
+// 56-bit shifts on (lo, hi) pairs of 28-bit words.
+function shlL(L, s) { return (L << s) & W28; }
+function shlH(L, H, s) { return ((H << s) | (L >>> (28 - s))) & W28; }
+function shrL(L, H, s) { return ((L >>> s) | (H << (28 - s))) & W28; }
+function shrH(H, s) { return H >>> s; }
+
+function popcnt(x) {
+  x = x - ((x >>> 1) & 0x55555555);
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return Math.imul((x + (x >>> 4)) & 0x0F0F0F0F, 0x01010101) >>> 24;
+}
+
+// Sets WL/WH to the empty cells where the owner of (pL, pH) would complete four in a row.
+function computeWin(pL, pH, mL, mH) {
+  let rL = shlL(pL, 1) & shlL(pL, 2) & shlL(pL, 3);
+  let rH = shlH(pL, pH, 1) & shlH(pL, pH, 2) & shlH(pL, pH, 3);
+  for (let k = 0; k < 3; k++) {
+    const d = k === 0 ? 7 : k === 1 ? 6 : 8; // horizontal, two diagonals
+    const a1L = shlL(pL, d), a1H = shlH(pL, pH, d);
+    const a2L = shlL(pL, 2 * d), a2H = shlH(pL, pH, 2 * d);
+    const a3L = shlL(pL, 3 * d), a3H = shlH(pL, pH, 3 * d);
+    const b1L = shrL(pL, pH, d), b1H = shrH(pH, d);
+    const b2L = shrL(pL, pH, 2 * d), b2H = shrH(pH, 2 * d);
+    const b3L = shrL(pL, pH, 3 * d), b3H = shrH(pH, 3 * d);
+    let tL = a1L & a2L;
+    let tH = a1H & a2H;
+    rL |= tL & (a3L | b1L);
+    rH |= tH & (a3H | b1H);
+    tL = b1L & b2L;
+    tH = b1H & b2H;
+    rL |= tL & (a1L | b3L);
+    rH |= tH & (a1H | b3H);
+  }
+  WL = rL & (BRD_LO ^ mL);
+  WH = rH & (BRD_HI ^ mH);
+}
+
+function nega(d, alpha, beta) {
+  if ((++solveNodes & 16383) === 0 && Date.now() > solveDeadline) throw TIMEOUT;
+  const cL = sCurLo[d], cH = sCurHi[d], mL = sMaskLo[d], mH = sMaskHi[d], n = sMoves[d];
+  let pL = (mL + BOT_LO) & BRD_LO;
+  let pH = (mH + BOT_HI) & BRD_HI;
+
+  computeWin(cL, cH, mL, mH);
+  if ((WL & pL) | (WH & pH)) return (43 - n) >> 1; // can win right now
+
+  computeWin(cL ^ mL, cH ^ mH, mL, mH); // opponent's winning cells
+  const oL = WL, oH = WH;
+  const fL = pL & oL, fH = pH & oH;
+  if (fL | fH) {
+    if (popcnt(fL) + popcnt(fH) > 1) return -((42 - n) >> 1); // two threats: lost
+    pL = fL; // must block the single threat
+    pH = fH;
+  }
+  pL &= ~shrL(oL, oH, 1); // never play directly under a cell the opponent wins on
+  pH &= ~shrH(oH, 1);
+  if (!(pL | pH)) return -((42 - n) >> 1);
+  if (n >= 40) return 0;
+
+  let min = -((40 - n) >> 1);
+  if (alpha < min) { alpha = min; if (alpha >= beta) return alpha; }
+  let max = (41 - n) >> 1;
+  if (beta > max) { beta = max; if (alpha >= beta) return beta; }
+
+  const kL = cL + mL, kH = cH + mH;
+  const idx = (Math.imul(kL, 0x9E3779B1) ^ Math.imul(kH, 0x85EBCA77)) >>> (32 - TT_BITS);
+  const v = ttVal[idx];
+  if (v !== 0 && ttLo[idx] === kL && ttHi[idx] === kH) {
+    if (v > 37) {
+      min = v - 56;
+      if (alpha < min) { alpha = min; if (alpha >= beta) return alpha; }
+    } else {
+      max = v - 19;
+      if (beta > max) { beta = max; if (alpha >= beta) return beta; }
+    }
+  }
+
+  // Order moves by how many winning cells they create (insertion sort, centre first on ties).
+  const base = d * 7;
+  let cnt = 0;
+  for (let i = 0; i < 7; i++) {
+    const c = COLUMN_ORDER[i];
+    const bL = c < 4 ? pL & (0x7F << (7 * c)) : 0;
+    const bH = c >= 4 ? pH & (0x7F << (7 * (c - 4))) : 0;
+    if (!(bL | bH)) continue;
+    computeWin(cL | bL, cH | bH, mL, mH);
+    const s = popcnt(WL) + popcnt(WH);
+    let j = cnt++;
+    while (j > 0 && ordScore[base + j - 1] < s) {
+      ordScore[base + j] = ordScore[base + j - 1];
+      ordCol[base + j] = ordCol[base + j - 1];
+      j--;
+    }
+    ordScore[base + j] = s;
+    ordCol[base + j] = c;
+  }
+
+  for (let i = 0; i < cnt; i++) {
+    const c = ordCol[base + i];
+    const bL = c < 4 ? pL & (0x7F << (7 * c)) : 0;
+    const bH = c >= 4 ? pH & (0x7F << (7 * (c - 4))) : 0;
+    sCurLo[d + 1] = cL ^ mL;
+    sCurHi[d + 1] = cH ^ mH;
+    sMaskLo[d + 1] = mL | bL;
+    sMaskHi[d + 1] = mH | bH;
+    sMoves[d + 1] = n + 1;
+    const score = -nega(d + 1, -beta, -alpha);
+    if (score >= beta) {
+      ttLo[idx] = kL; ttHi[idx] = kH; ttVal[idx] = score + 56; // lower bound
+      return score;
+    }
+    if (score > alpha) alpha = score;
+  }
+  ttLo[idx] = kL; ttHi[idx] = kH; ttVal[idx] = Math.max(alpha, -18) + 19; // upper bound
+  return alpha;
+}
+
+// Loads `board` into search slot 0 with `toMove` as the side to move.
+function loadPosition(board, toMove) {
+  let cL = 0, cH = 0, mL = 0, mH = 0, n = 0;
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const v = board[r][c];
+      if (v === 0) continue;
+      n++;
+      const bit = 1 << (7 * (c & 3) + (ROWS - 1 - r));
+      if (c < 4) { mL |= bit; if (v === toMove) cL |= bit; }
+      else { mH |= bit; if (v === toMove) cH |= bit; }
+    }
+  }
+  sCurLo[0] = cL; sCurHi[0] = cH; sMaskLo[0] = mL; sMaskHi[0] = mH; sMoves[0] = n;
+}
+
+// Exact value of the position in slot 0 for the side to move. `weak` only decides win/draw/loss.
+function solveLoaded(weak) {
+  const n = sMoves[0];
+  computeWin(sCurLo[0], sCurHi[0], sMaskLo[0], sMaskHi[0]);
+  if ((WL & ((sMaskLo[0] + BOT_LO) & BRD_LO)) | (WH & ((sMaskHi[0] + BOT_HI) & BRD_HI))) return (43 - n) >> 1;
+  let min = weak ? -1 : -((42 - n) >> 1);
+  let max = weak ? 1 : (43 - n) >> 1;
+  while (min < max) {
+    let med = min + (((max - min) / 2) | 0);
+    if (med <= 0 && ((min / 2) | 0) < med) med = (min / 2) | 0;
+    else if (med >= 0 && ((max / 2) | 0) > med) med = (max / 2) | 0;
+    const r = nega(0, med, med + 1);
+    if (r <= med) max = r; else min = r;
+  }
+  return min;
+}
+
+// Returns a provably best column for `player`, or -1 if the game could not be solved in time.
+// Among equally good outcomes it prefers the fastest win / slowest loss when time allows.
+function solverMove(board, player, timeLimitMs = 1500) {
+  const opponent = player === 1 ? 2 : 1;
+  const legal = COLUMN_ORDER.filter((c) => board[0][c] === 0);
+  for (const c of legal) {
+    const r = dropPiece(board, c, player);
+    const wins = winsAt(board, r, c, player);
+    board[r][c] = 0;
+    if (wins) return c;
+  }
+  const childValue = (c, weak) => {
+    const r = dropPiece(board, c, player);
+    loadPosition(board, opponent);
+    board[r][c] = 0;
+    return -solveLoaded(weak);
+  };
+  solveDeadline = Date.now() + timeLimitMs;
+  try {
+    const results = legal.map((c) => ({ col: c, value: childValue(c, true) }));
+    const best = Math.max(...results.map((x) => x.value));
+    const candidates = results.filter((x) => x.value === best);
+    let pick = candidates[0].col;
+    if (candidates.length > 1) {
+      try {
+        let bestScore = -Infinity;
+        for (const k of candidates) {
+          const s = childValue(k.col, false);
+          if (s > bestScore) { bestScore = s; pick = k.col; }
+        }
+      } catch (e) {
+        if (e !== TIMEOUT) throw e; // keep the best candidate found so far
+      }
+    }
+    return pick;
+  } catch (e) {
+    if (e !== TIMEOUT) throw e;
+    return -1;
+  } finally {
+    solveDeadline = Infinity;
+  }
+}
+
+// Perfect play when the position can be solved in time, strong heuristic play otherwise.
+// The solver is skipped for the first moves, where solving takes minutes (the table it fills
+// during a timed-out attempt is kept, so later attempts reuse that work).
+const SOLVER_MIN_STONES = 8;
+
+function chooseMove(board, player) {
+  const stones = board.reduce((sum, row) => sum + row.filter((v) => v !== 0).length, 0);
+  if (stones === 0) return 3; // the centre column is the known winning first move
+  if (stones >= SOLVER_MIN_STONES) {
+    const col = solverMove(board, player, 2500);
+    if (col >= 0) return col;
+  }
+  return bestMove(board, player, 12, 1000);
+}
   </script>
 
   <!-- User interface -->
@@ -340,7 +575,7 @@ function bestMove(board, player, maxDepth = 12, timeLimitMs = 2000) {
   function scheduleComputerMove() {
     statusEl.textContent = "Computer is thinking…";
     // Let the browser paint the human's move before the search blocks the thread.
-    timer = setTimeout(() => play(bestMove(board, COMPUTER)), 50);
+    timer = setTimeout(() => play(chooseMove(board, COMPUTER)), 50);
   }
 
   function play(col) {
