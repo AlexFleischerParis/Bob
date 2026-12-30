@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1565c0">
+  <!-- Self-contained page: no external resources and no network access allowed. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Connect 4</title>
+  <style>
+    :root {
+      --p1: #e53935;
+      --p2: #fdd835;
+      --cell: min(10.5vw, 64px);
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      font-family: system-ui, sans-serif;
+      background: #eceff1;
+      color: #263238;
+      touch-action: manipulation;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    main {
+      text-align: center;
+      padding: 1rem;
+    }
+
+    h1 {
+      margin: 0.5rem 0;
+    }
+
+    #status {
+      font-size: 1.2rem;
+      font-weight: 600;
+      min-height: 1.5em;
+    }
+
+    #board {
+      display: inline-grid;
+      grid-template-columns: repeat(7, var(--cell));
+      gap: 6px;
+      padding: 10px;
+      background: #1565c0;
+      border-radius: 12px;
+    }
+
+    .cell {
+      width: var(--cell);
+      height: var(--cell);
+      border: 0;
+      padding: 0;
+      border-radius: 50%;
+      background: #eceff1;
+      cursor: pointer;
+    }
+
+    .cell.p1 { background: var(--p1); }
+    .cell.p2 { background: var(--p2); }
+    .cell.win { box-shadow: 0 0 0 4px #fff, 0 0 12px 6px #fff; }
+    .cell:disabled { cursor: default; }
+    .cell:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+
+    #board.active .cell:not(.p1):not(.p2):hover { background: #cfd8dc; }
+
+    #start {
+      margin-bottom: 1rem;
+    }
+
+    #start[hidden] {
+      display: none;
+    }
+
+    #start button,
+    #undo,
+    #reset {
+      margin-top: 1.2rem;
+      padding: 0.6rem 1.4rem;
+      font-size: 1rem;
+      border: 0;
+      border-radius: 6px;
+      background: #1565c0;
+      color: #fff;
+      cursor: pointer;
+    }
+
+    #undo:disabled {
+      background: #90a4ae;
+      cursor: default;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Connect 4</h1>
+    <p id="status" role="status" aria-live="polite"></p>
+    <div id="start">
+      <button id="start-human" type="button">I'll start</button>
+      <button id="start-computer" type="button">Computer starts</button>
+    </div>
+    <div id="board" role="grid" aria-label="Connect 4 board"></div>
+    <button id="undo" type="button">Undo 2 moves</button>
+    <button id="reset" type="button">New game</button>
+  </main>
+
+  <!-- Game logic and computer player (no DOM access; tested by logic.test.js) -->
+  <script>
+const ROWS = 6;
+const COLS = 7;
+
+function createBoard() {
+  return Array.from({ length: ROWS }, () => Array(COLS).fill(0));
+}
+
+// Drops a piece in the column. Returns the row it landed in, or -1 if the column is full/invalid.
+function dropPiece(board, col, player) {
+  if (!Number.isInteger(col) || col < 0 || col >= COLS) return -1;
+  for (let r = ROWS - 1; r >= 0; r--) {
+    if (board[r][col] === 0) {
+      board[r][col] = player;
+      return r;
+    }
+  }
+  return -1;
+}
+
+// Returns an array of 4 [row, col] cells if the player has four in a row, else null.
+function findWin(board, player) {
+  const dirs = [[0, 1], [1, 0], [1, 1], [1, -1]];
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      for (const [dr, dc] of dirs) {
+        const cells = [];
+        for (let i = 0; i < 4; i++) {
+          const rr = r + dr * i;
+          const cc = c + dc * i;
+          if (rr < 0 || rr >= ROWS || cc < 0 || cc >= COLS || board[rr][cc] !== player) break;
+          cells.push([rr, cc]);
+        }
+        if (cells.length === 4) return cells;
+      }
+    }
+  }
+  return null;
+}
+
+function isFull(board) {
+  return board[0].every((cell) => cell !== 0);
+}
+
+// ---- Computer player: negamax with alpha-beta pruning ----
+
+const WIN_SCORE = 1000000;
+const COLUMN_ORDER = [3, 2, 4, 1, 5, 0, 6]; // centre first prunes better
+
+function winsAt(board, r, c, player) {
+  for (const [dr, dc] of [[0, 1], [1, 0], [1, 1], [1, -1]]) {
+    let count = 1;
+    for (const sign of [1, -1]) {
+      let rr = r + dr * sign;
+      let cc = c + dc * sign;
+      while (rr >= 0 && rr < ROWS && cc >= 0 && cc < COLS && board[rr][cc] === player) {
+        count++;
+        rr += dr * sign;
+        cc += dc * sign;
+      }
+    }
+    if (count >= 4) return true;
+  }
+  return false;
+}
+
+function scoreWindow(board, r, c, dr, dc, player) {
+  let mine = 0;
+  let theirs = 0;
+  for (let i = 0; i < 4; i++) {
+    const v = board[r + dr * i][c + dc * i];
+    if (v === player) mine++;
+    else if (v !== 0) theirs++;
+  }
+  if (mine && theirs) return 0;
+  if (mine === 3) return 5;
+  if (mine === 2) return 2;
+  if (theirs === 3) return -6;
+  if (theirs === 2) return -2;
+  return 0;
+}
+
+// Static evaluation from `player`'s point of view.
+function evaluate(board, player) {
+  let score = 0;
+  for (let r = 0; r < ROWS; r++) {
+    if (board[r][3] === player) score += 3;
+    else if (board[r][3] !== 0) score -= 3;
+  }
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      if (c + 3 < COLS) score += scoreWindow(board, r, c, 0, 1, player);
+      if (r + 3 < ROWS) score += scoreWindow(board, r, c, 1, 0, player);
+      if (r + 3 < ROWS && c + 3 < COLS) score += scoreWindow(board, r, c, 1, 1, player);
+      if (r + 3 < ROWS && c - 3 >= 0) score += scoreWindow(board, r, c, 1, -1, player);
+    }
+  }
+  return score;
+}
+
+const TIMEOUT = Symbol("timeout");
+let deadline = Infinity;
+let nodeCount = 0;
+
+function negamax(board, depth, alpha, beta, player) {
+  if ((++nodeCount & 4095) === 0 && Date.now() > deadline) throw TIMEOUT;
+  const opponent = player === 1 ? 2 : 1;
+  let moved = false;
+  let best = -Infinity;
+  for (const col of COLUMN_ORDER) {
+    const row = dropPiece(board, col, player);
+    if (row < 0) continue;
+    moved = true;
+    let score;
+    if (winsAt(board, row, col, player)) {
+      score = WIN_SCORE + depth; // faster wins score higher
+    } else if (depth <= 1) {
+      score = -evaluate(board, opponent);
+    } else {
+      score = -negamax(board, depth - 1, -beta, -alpha, opponent);
+    }
+    board[row][col] = 0;
+    if (score > best) best = score;
+    if (best > alpha) alpha = best;
+    if (alpha >= beta) break;
+  }
+  return moved ? best : 0; // no legal move: draw
+}
+
+// Searches `depth` plies; tries `first` (the previous iteration's best column) before the others.
+function searchRoot(board, player, depth, first) {
+  const opponent = player === 1 ? 2 : 1;
+  const order = first < 0 ? COLUMN_ORDER : [first, ...COLUMN_ORDER.filter((c) => c !== first)];
+  let bestCol = -1;
+  let bestScore = -Infinity;
+  let alpha = -Infinity;
+  for (const col of order) {
+    const row = dropPiece(board, col, player);
+    if (row < 0) continue;
+    let score;
+    if (winsAt(board, row, col, player)) {
+      score = WIN_SCORE + depth;
+    } else {
+      score = -negamax(board, depth - 1, -Infinity, -alpha, opponent);
+    }
+    board[row][col] = 0;
+    if (score > bestScore) {
+      bestScore = score;
+      bestCol = col;
+    }
+    if (bestScore > alpha) alpha = bestScore;
+  }
+  return { col: bestCol, score: bestScore };
+}
+
+// Returns the best column for `player`. Searches deeper and deeper (up to `maxDepth` plies)
+// and stops when `timeLimitMs` runs out, using the result of the last completed depth.
+function bestMove(board, player, maxDepth = 12, timeLimitMs = 2000) {
+  const saved = board.map((row) => row.slice());
+  deadline = Date.now() + timeLimitMs;
+  let bestCol = -1;
+  try {
+    for (let depth = 2; depth <= maxDepth; depth++) {
+      const { col, score } = searchRoot(board, player, depth, bestCol);
+      bestCol = col;
+      if (score >= WIN_SCORE) break; // forced win found
+    }
+  } catch (e) {
+    if (e !== TIMEOUT) throw e;
+    // Search was aborted mid-move: restore the board exactly.
+    board.forEach((row, i) => row.splice(0, COLS, ...saved[i]));
+  }
+  deadline = Infinity;
+  return bestCol;
+}
+  </script>
+
+  <!-- User interface -->
+  <script>
+(function () {
+  const HUMAN = 1;
+  const COMPUTER = 2;
+  const boardEl = document.getElementById("board");
+  const statusEl = document.getElementById("status");
+  const startEl = document.getElementById("start");
+  const undoEl = document.getElementById("undo");
+  const cells = [];
+  const NAMES = { [HUMAN]: "Red", [COMPUTER]: "Yellow" };
+
+  let board;
+  let current;
+  let over;
+  let timer = null;
+  let history = []; // moves played so far: { row, col, player }
+
+  for (let r = 0; r < ROWS; r++) {
+    cells.push([]);
+    for (let c = 0; c < COLS; c++) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cell";
+      btn.addEventListener("click", () => {
+        if (current === HUMAN) play(c);
+      });
+      boardEl.appendChild(btn);
+      cells[r].push(btn);
+    }
+  }
+
+  function render(winCells) {
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const v = board[r][c];
+        const btn = cells[r][c];
+        btn.className = "cell" + (v ? " p" + v : "");
+        btn.disabled = over || current !== HUMAN;
+        btn.setAttribute(
+          "aria-label",
+          `Column ${c + 1}, row ${r + 1}: ${v ? NAMES[v] : "empty"}`
+        );
+      }
+    }
+    if (winCells) winCells.forEach(([r, c]) => cells[r][c].classList.add("win"));
+    boardEl.classList.toggle("active", !over && current === HUMAN);
+    // Undo needs a human move to take back, and the computer must not be mid-move.
+    undoEl.disabled = !(over || current === HUMAN) || !history.some((m) => m.player === HUMAN);
+  }
+
+  function scheduleComputerMove() {
+    statusEl.textContent = "Computer is thinking…";
+    // Let the browser paint the human's move before the search blocks the thread.
+    timer = setTimeout(() => play(bestMove(board, COMPUTER)), 50);
+  }
+
+  function play(col) {
+    if (over) return;
+    const row = dropPiece(board, col, current);
+    if (row < 0) return;
+    const mover = current;
+    history.push({ row, col, player: mover });
+    const win = findWin(board, mover);
+    if (win) {
+      over = true;
+      statusEl.textContent = mover === HUMAN ? "You win!" : "Computer wins!";
+    } else if (isFull(board)) {
+      over = true;
+      statusEl.textContent = "It's a draw!";
+    } else {
+      current = mover === HUMAN ? COMPUTER : HUMAN;
+      if (current === COMPUTER) {
+        scheduleComputerMove();
+      } else {
+        statusEl.textContent = "Your turn (Red)";
+      }
+    }
+    render(win);
+  }
+
+  // Takes back the human's last move and the computer's reply, so it is the human's turn again.
+  function undo() {
+    if (undoEl.disabled) return;
+    let removedHuman = false;
+    while (!removedHuman) {
+      const { row, col, player } = history.pop();
+      board[row][col] = 0;
+      removedHuman = player === HUMAN;
+    }
+    current = HUMAN;
+    over = false;
+    statusEl.textContent = "Your turn (Red)";
+    render();
+  }
+
+  // Shows the "who starts?" prompt; the board stays locked (current = null) until a choice is made.
+  function reset() {
+    clearTimeout(timer);
+    board = createBoard();
+    history = [];
+    current = null;
+    over = false;
+    startEl.hidden = false;
+    statusEl.textContent = "Who should start?";
+    render();
+  }
+
+  function start(first) {
+    startEl.hidden = true;
+    current = first;
+    if (first === COMPUTER) {
+      scheduleComputerMove();
+    } else {
+      statusEl.textContent = "Your turn (Red)";
+    }
+    render();
+  }
+
+  document.getElementById("start-human").addEventListener("click", () => start(HUMAN));
+  document.getElementById("start-computer").addEventListener("click", () => start(COMPUTER));
+  undoEl.addEventListener("click", undo);
+  document.getElementById("reset").addEventListener("click", reset);
+  reset();
+})();
+  </script>
+</body>
+</html>
